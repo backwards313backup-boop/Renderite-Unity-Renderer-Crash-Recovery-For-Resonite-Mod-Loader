@@ -72,6 +72,9 @@ internal static class RendererDiagnostics
         if (fatal is not null)
             text.Append('\n').Append(fatal.Trim());
 
+        if (TransformCheckFailed(exception))
+            text.Append("\nThe renderer rejected a transform update for an index it does not have (the transform check added in Renderite 1.4.5). On a replacement renderer this means the transform resynchronization after a recovery missed something.");
+
         List<string> crashes = CollectCrashFolders(launch.StartedUtc);
         if (crashes.Count > 0)
             text.Append("\nUnity wrote a native crash dump: ").Append(string.Join(", ", crashes));
@@ -86,6 +89,11 @@ internal static class RendererDiagnostics
         else
             RenderiteRecoveryMod.Warn(text.ToString());
     }
+
+    internal static bool TransformCheckFailed(string? exception) =>
+        exception is not null && (exception.Contains("Invalid transformId in", StringComparison.Ordinal)
+            || exception.Contains("Invalid removedIndex in removal", StringComparison.Ordinal)
+            || exception.Contains("Invalid newParentId in parentUpdate", StringComparison.Ordinal));
 
     internal static string? ReadLastException(string path, out string? fatalLine)
     {

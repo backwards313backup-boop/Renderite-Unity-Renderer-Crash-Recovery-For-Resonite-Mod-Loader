@@ -16,6 +16,10 @@ internal static class Settings
         "How long, in seconds, the renderer has to run after a recovery before its next failure recovery_attempts resets.",
         () => 120, valueValidator: value => value >= 1);
 
+    internal static readonly ModConfigurationKey<int> HangLimitSecondsKey = new("renderer_hang_seconds",
+        "How long, in seconds, the renderer may stop responding before it is stopped and recovered like after a crash. Only counts while its window does not respond to Windows and Resonite is waiting for it. Values below 15 count as 15. 0 = never (Windows only).",
+        () => 60, valueValidator: value => value >= 0);
+
     internal static readonly ModConfigurationKey<long> JournalLimitMbKey = new("journal_limit_mb",
         "Largest recovery journal, in MB (commands held in memory plus their archived payloads). Past it, recovery is disabled for the session and the journal is freed. Rendering continues normally. 0 = no limit.",
         () => 0, valueValidator: value => value >= 0);
@@ -76,7 +80,7 @@ internal static class Settings
 
     internal static readonly ModConfigurationKey[] Keys =
     [
-        RecoveryAttemptsKey, StableSecondsKey, JournalLimitMbKey,
+        RecoveryAttemptsKey, StableSecondsKey, HangLimitSecondsKey, JournalLimitMbKey,
         JournalEntryLimitKey, ArchiveDiskLimitMbKey, ArchiveDirectoryKey, ArchiveMemoryMbKey,
         CompactionThresholdMbKey, ShowDashPanelKey, ShowForceExitButtonKey, WriteLogFilesKey, AssetQuarantineKey,
         ExitWhenRecoveryFailsKey, SaveWorldsOnCrashKey, JournalTelemetryKey
@@ -90,6 +94,7 @@ internal static class Settings
 
     internal static volatile int RecoveryAttempts = 10;
     internal static volatile int StableSeconds = 120;
+    internal static volatile int HangLimitSeconds = 60;
     internal static volatile bool ShowDashPanel = true;
     internal static volatile bool ShowForceExitButton = true;
     internal static volatile bool WriteLogFiles = true;
@@ -137,7 +142,7 @@ internal static class Settings
         RenderiteRecoveryMod.Msg($"Settings ({FilePath}): {Describe()}.");
     }
 
-    internal static string Describe() => $"recovery_attempts={RecoveryAttempts}, stable_seconds={StableSeconds}, journal_limit_mb={CommandJournal.ByteLimit / Megabyte}, journal_entry_limit={CommandJournal.EntryLimit}, archive_disk_limit_mb={PayloadArchiver.DiskLimit / Megabyte}, archive_directory=\"{Get(ArchiveDirectoryKey)}\" ({PayloadArchiver.Directory}), archive_memory_mb={PayloadArchiver.MemoryLimit / Megabyte}, compaction_threshold_mb={PayloadArchiver.CompactionThreshold / Megabyte}, show_dash_panel={ShowDashPanel}, show_force_exit_button={ShowForceExitButton}, write_log_files={WriteLogFiles}, asset_quarantine={QuarantineAssets}, exit_when_recovery_fails={ExitWhenRecoveryFails}, save_worlds_on_crash={SaveWorldsOnCrash}, journal_telemetry={JournalTelemetry.Enabled}";
+    internal static string Describe() => $"recovery_attempts={RecoveryAttempts}, stable_seconds={StableSeconds}, renderer_hang_seconds={HangLimitSeconds}, journal_limit_mb={CommandJournal.ByteLimit / Megabyte}, journal_entry_limit={CommandJournal.EntryLimit}, archive_disk_limit_mb={PayloadArchiver.DiskLimit / Megabyte}, archive_directory=\"{Get(ArchiveDirectoryKey)}\" ({PayloadArchiver.Directory}), archive_memory_mb={PayloadArchiver.MemoryLimit / Megabyte}, compaction_threshold_mb={PayloadArchiver.CompactionThreshold / Megabyte}, show_dash_panel={ShowDashPanel}, show_force_exit_button={ShowForceExitButton}, write_log_files={WriteLogFiles}, asset_quarantine={QuarantineAssets}, exit_when_recovery_fails={ExitWhenRecoveryFails}, save_worlds_on_crash={SaveWorldsOnCrash}, journal_telemetry={JournalTelemetry.Enabled}";
 
     private static T Get<T>(ModConfigurationKey<T> key)
     {
@@ -153,6 +158,8 @@ internal static class Settings
         WriteLogFiles = Get(WriteLogFilesKey);
         RecoveryAttempts = Math.Max(1, Get(RecoveryAttemptsKey));
         StableSeconds = Math.Max(1, Get(StableSecondsKey));
+        int hangLimit = Get(HangLimitSecondsKey);
+        HangLimitSeconds = hangLimit <= 0 ? 0 : Math.Max(HangDetector.MinimumLimitSeconds, hangLimit);
         CommandJournal.ByteLimit = Math.Max(0, Get(JournalLimitMbKey)) * Megabyte;
         CommandJournal.EntryLimit = Math.Max(0, Get(JournalEntryLimitKey));
         PayloadArchiver.Configure(Math.Max(0, Get(ArchiveDiskLimitMbKey)) * Megabyte,

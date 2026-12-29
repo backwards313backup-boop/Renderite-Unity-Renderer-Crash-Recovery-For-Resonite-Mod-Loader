@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using FrooxEngine;
 using HarmonyLib;
 using Renderite.Shared;
@@ -7,10 +9,12 @@ namespace RenderiteRecovery;
 
 internal static class Compatibility
 {
-    internal const string TestedEngineVersion = "2026.9.18.82";
-    internal const string TestedSharedVersion = "1.3.2.0";
+    internal const string TestedEngineVersion = "2026.12.24.1224";
+    internal const string TestedSharedVersion = "1.5.0.0";
 
-    internal sealed record Result(IReadOnlyList<string> MissingRequired, IReadOnlyList<string> MissingOptional)
+    internal static int MissingAtStartup { get; private set; }
+
+    internal sealed record Result(IReadOnlyList<string> MissingRequired, IReadOnlyList<string> MissingOptional, IReadOnlyList<string> MissingHelpers)
     {
         internal bool CanRun => MissingRequired.Count == 0;
         internal bool ExitButtonAvailable => MissingOptional.Count == 0;
@@ -20,6 +24,7 @@ internal static class Compatibility
     {
         var required = new List<string>();
         var optional = new List<string>();
+        var helpers = new List<string>();
 
         Method(required, typeof(RenderiteMessagingHost), "SendCommand");
         Method(required, typeof(RenderSystem), "WaitForFrameBegin");
@@ -27,19 +32,18 @@ internal static class Compatibility
         Method(required, typeof(RenderSystem), "HandleFailure");
         Method(required, typeof(RenderSystem), "HandleCommand");
         Method(required, typeof(RenderManager), "ComputeRenderUpdate");
-        Method(required, typeof(Engine), "ForceCrash");
 
         Field(required, typeof(RenderSystem), "_messagingHost");
         Field(required, typeof(RenderSystem), "_sharedMemory");
         Field(required, typeof(RenderSystem), "_actualHeadOutputDevice");
         Field(required, typeof(RenderSystem), "_frameStartEvent");
-        Method(required, typeof(RenderSystem), "RendererWatchdog");
         Method(required, typeof(RenderSystem), "AllocateBlock");
         Setter(required, typeof(RenderSystem), nameof(RenderSystem.RendererProcess));
         Setter(required, typeof(RenderSystem), nameof(RenderSystem.State));
         Field(required, typeof(RenderiteMessagingHost), "_primary");
         Field(required, typeof(RenderiteMessagingHost), "_background");
-        Field(required, typeof(SharedMemoryManager), "_managers");
+        if (AccessTools.Field(typeof(SharedMemoryManager), "_managers")?.FieldType != typeof(List<SharedMemoryBlockManager>))
+            required.Add("SharedMemoryManager._managers");
 
         Field(required, typeof(RenderManager), "_stagedRenderSpaceUpdate");
         Field(required, typeof(RenderTransformManager), "_renderableSlots");
@@ -67,7 +71,65 @@ internal static class Compatibility
         Method(optional, typeof(ExitScreen), "OnStart");
         Property(optional, typeof(RadiantDashScreen), "ScreenCanvas");
 
-        return new Result(required, optional);
+        Method(helpers, typeof(Mesh), "FreeMeshBuffer");
+        Field(helpers, typeof(Mesh), "meshBuffer");
+        Field(helpers, typeof(SharedMemoryBlockManager), "blocks");
+        Property(helpers, typeof(SharedMemoryManager), "Lock");
+        Field(helpers, typeof(MessagingManager), "_lock");
+        Field(helpers, typeof(MessagingManager), "receiverThread");
+        Collect(helpers, "texture readbacks", OrphanedReadbacks.MissingMembers);
+        Collect(helpers, "reflection probe bakes", OrphanedProbeRenders.MissingMembers);
+        Collect(helpers, "frame results", StaleFrameResults.MissingMembers);
+        Collect(helpers, "the mod's own references", () => UnresolvedReferences(typeof(Compatibility).Assembly));
+        MissingAtStartup = helpers.Count;
+        return new Result(required, optional, helpers);
+    }
+
+    private static void Collect(List<string> missing, string what, Func<IEnumerable<string>> check)
+    {
+        try { missing.AddRange(check()); }
+        catch (Exception ex) { missing.Add($"{what} ({ex.GetBaseException().Message})"); }
+    }
+
+    internal static unsafe List<string> UnresolvedReferences(Assembly assembly)
+    {
+        var missing = new SortedSet<string>(StringComparer.Ordinal);
+        if (!assembly.TryGetRawMetadata(out byte* blob, out int length))
+            return [];
+
+        var reader = new MetadataReader(blob, length);
+        Module module = assembly.ManifestModule;
+        foreach (TypeReferenceHandle handle in reader.TypeReferences)
+        {
+            if (IsGone(() => module.ResolveType(MetadataTokens.GetToken(handle))))
+                missing.Add(TypeName(reader, handle));
+        }
+        foreach (MemberReferenceHandle handle in reader.MemberReferences)
+        {
+            MemberReference member = reader.GetMemberReference(handle);
+            string owner = member.Parent.Kind == HandleKind.TypeReference ? TypeName(reader, (TypeReferenceHandle)member.Parent) : "";
+            if (!missing.Contains(owner) && IsGone(() => module.ResolveMember(MetadataTokens.GetToken(handle))))
+                missing.Add(owner.Length > 0 ? $"{owner}.{reader.GetString(member.Name)}" : reader.GetString(member.Name));
+        }
+        return missing.ToList();
+    }
+
+    private static string TypeName(MetadataReader reader, TypeReferenceHandle handle)
+    {
+        TypeReference type = reader.GetTypeReference(handle);
+        string space = reader.GetString(type.Namespace);
+        string name = reader.GetString(type.Name);
+        return space.Length > 0 ? $"{space}.{name}" : name;
+    }
+
+    private static bool IsGone(Action resolve)
+    {
+        try
+        {
+            resolve();
+            return false;
+        }
+        catch (Exception ex) { return ex is TypeLoadException or MissingMemberException or FileNotFoundException; }
     }
 
     internal static void LogVersions()

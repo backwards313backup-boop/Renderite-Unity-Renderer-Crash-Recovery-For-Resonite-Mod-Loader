@@ -1,69 +1,9 @@
-using System.Diagnostics;
 using System.Reflection;
-using System.Reflection.Emit;
 using FrooxEngine;
 using HarmonyLib;
 using Renderite.Shared;
 
 namespace RenderiteRecovery;
-
-[HarmonyPatch]
-internal static class RendererWatchdogPatch
-{
-    private static int _reportedPid;
-
-    internal static bool Active { get; private set; }
-
-    private static MethodBase? Target() =>
-        AccessTools.AsyncMoveNext(AccessTools.Method(typeof(RenderSystem), "RendererWatchdog"));
-
-    private static bool Prepare()
-    {
-        if (Target() is not null)
-            return true;
-
-        RenderiteRecoveryMod.Warn("Could not find the engine's renderer watchdog loop. It will still try to shut Resonite down when a renderer dies.");
-        return false;
-    }
-
-    private static MethodBase TargetMethod() => Target()!;
-
-    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-    {
-        MethodInfo hasExited = AccessTools.PropertyGetter(typeof(Process), nameof(Process.HasExited));
-        List<CodeInstruction> code = instructions.ToList();
-        int calls = code.Count(instruction => instruction.Calls(hasExited));
-        if (calls != 1)
-        {
-            RenderiteRecoveryMod.Warn($"The engine's renderer watchdog changed ({calls} exit checks instead of 1), so it is left unpatched.");
-            return code;
-        }
-        foreach (CodeInstruction instruction in code.Where(instruction => instruction.Calls(hasExited)))
-        {
-            instruction.opcode = OpCodes.Call;
-            instruction.operand = AccessTools.Method(typeof(RendererWatchdogPatch), nameof(HasExited));
-        }
-        Active = true;
-        return code;
-    }
-
-    private static bool HasExited(Process process)
-    {
-        if (!process.HasExited)
-            return false;
-
-        if (!RecoveryCoordinator.HandlesRendererExit)
-            return true;
-
-        int pid = 0;
-        try { pid = process.Id; }
-        catch (InvalidOperationException) { }
-        if (Interlocked.Exchange(ref _reportedPid, pid) != pid)
-            RenderiteRecoveryMod.Msg($"The engine's renderer watchdog saw renderer {pid} exit, recovery handles it, so the watchdog keeps running instead of shutting Resonite down.");
-
-        return false;
-    }
-}
 
 [HarmonyPatch]
 internal static class MeshBufferFreePatch
@@ -73,7 +13,7 @@ internal static class MeshBufferFreePatch
     private static readonly Lazy<(MethodInfo Method, FieldInfo Owner)?> Found = new(Find);
     private static int _failures;
 
-    internal static bool Active { get; private set; }
+    internal static bool Active { get; set; }
 
     internal static MeshBuffer? BufferOf(Mesh mesh) => MeshBufferField?.GetValue(mesh) as MeshBuffer;
 
@@ -113,11 +53,7 @@ internal static class MeshBufferFreePatch
         return false;
     }
 
-    private static MethodBase TargetMethod()
-    {
-        Active = true;
-        return Found.Value!.Value.Method;
-    }
+    private static MethodBase TargetMethod() => Found.Value!.Value.Method;
 
     private static void Prefix(object __instance)
     {
@@ -144,14 +80,30 @@ internal static class SendCommandPatch
         finally { JournalTelemetry.End(probe, command); }
     }
 
+    private static Exception? Finalizer(Exception? __exception, RendererCommand command) =>
+        __exception is not null && RecoveryCoordinator.AbsorbsSendFailure(command, __exception) ? null : __exception;
+
     private static bool Send(RendererCommand command, bool isBackground)
     {
         using var measure = ResourceMetrics.MeasureCommand(ResourceMetrics.Area.Recording);
+        bool counted = RecoveryCoordinator.EnterEngineSend();
+        try { return Decide(command, isBackground); }
+        finally
+        {
+            if (counted)
+                RecoveryCoordinator.ExitEngineSend();
+        }
+    }
+
+    private static bool Decide(RendererCommand command, bool isBackground)
+    {
         if (RecoveryCoordinator.BlockQuarantined(command))
             return false;
 
         if (command is MaterialPropertyIdRequest request)
             PropertyIdMap.RequestSent(request);
+        else if (command is FreeSharedMemoryView freed)
+            PayloadArchiver.ForgetManager(freed.bufferId);
 
         if (RecoveryCoordinator.HoldMaterialBatch(command))
             return false;
@@ -161,8 +113,10 @@ internal static class SendCommandPatch
 
         RecoveryCoordinator.Record(command, isBackground);
         if (!RecoveryCoordinator.AllowOutbound)
+        {
+            InFlightRequests.Sent(command);
             return false;
-
+        }
         RecoveryCoordinator.PrepareOutbound(command);
         return true;
     }
@@ -186,12 +140,22 @@ internal static class WaitForFramePatch
         DashPanel.Poll();
         JournalTelemetry.Poll();
         if (!RecoveryCoordinator.RenderingSuspended)
+        {
+            HangDetector.FrameWaitStarted();
             return true;
-
+        }
         __result = null;
         Thread.Sleep(16);
         return false;
     }
+
+    private static void Finalizer() => HangDetector.FrameWaitEnded();
+}
+
+[HarmonyPatch(typeof(FrameFinalizeHandler), nameof(FrameFinalizeHandler.FrameFinalized))]
+internal static class FrameFinalizedPatch
+{
+    private static void Prefix(FrameFinalizeHandler __instance) => StaleFrameResults.FinishAfterFailure(__instance);
 }
 
 [HarmonyPatch(typeof(ReflectionProbeSH2Manager), "HandleResults")]
@@ -261,7 +225,7 @@ internal static class PropertyIdPatch
 {
     private static void Prefix(RendererCommand command)
     {
-        using var measure = ResourceMetrics.Measure(ResourceMetrics.Area.EngineHooks);
+        using var measure = ResourceMetrics.MeasureCommand(ResourceMetrics.Area.EngineHooks);
         if (command is MaterialPropertyIdResult result)
             PropertyIdMap.EngineReceived(result);
 
@@ -269,36 +233,9 @@ internal static class PropertyIdPatch
     }
 }
 
-[HarmonyPatch(typeof(Engine), nameof(Engine.ForceCrash))]
-internal static class ForceCrashPatch
+[HarmonyPatch(typeof(RenderSystem), "HandleCommand")]
+internal static class ReplyFailurePatch
 {
-    private static bool Prefix(Engine __instance)
-    {
-        RenderSystem renderSystem = __instance.RenderSystem;
-        if (ForceExit.Requested || __instance.ShutdownRequested)
-            return true;
-
-        try
-        {
-            if (RecoveryCoordinator.ShouldSuppressForceCrash)
-            {
-                RenderiteRecoveryMod.Msg($"Suppressed the engine's renderer watchdog shutdown (rendering suspended: {RecoveryCoordinator.RenderingSuspended}).");
-                RecoveryCoordinator.ReleaseFrameWait(renderSystem);
-                return false;
-            }
-            if (renderSystem.RendererProcess?.HasExited == true
-                && RecoveryCoordinator.Request(renderSystem, "renderer watchdog"))
-            {
-                RecoveryCoordinator.ReleaseFrameWait(renderSystem);
-                return false;
-            }
-        }
-        catch (InvalidOperationException) { return false; }
-        catch (Exception ex)
-        {
-            RenderiteRecoveryMod.Error($"Could not decide how to handle the engine's crash request: {ex}");
-            return !RecoveryCoordinator.RenderingSuspended;
-        }
-        return true;
-    }
+    private static Exception? Finalizer(Exception? __exception, RendererCommand command) =>
+        __exception is not null && RecoveryCoordinator.AbsorbsReplyFailure(command, __exception) ? null : __exception;
 }

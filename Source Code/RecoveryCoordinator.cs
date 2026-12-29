@@ -52,14 +52,30 @@ internal static class RecoveryCoordinator
     private static readonly object DeferGate = new();
     private static readonly List<DeferredCommand> DeferredCommands = new();
     private static bool _deferOverflow;
-    private sealed record DeferredCommand(byte[] Payload, bool Background, IReadOnlyList<PayloadArchiver.Buffer> Buffers);
+    private sealed record DeferredCommand(byte[] Payload, bool Background, IReadOnlyList<PayloadArchiver.Buffer> Buffers, bool Journaled);
+    private static readonly Dictionary<string, int> NewestDeferred = new();
+    private static readonly HashSet<int> FreedMeshes = new();
+    private static readonly TimeSpan FreedMeshGrace = TimeSpan.FromSeconds(10);
 
     private static readonly Queue<string> RecentReplay = new();
     private static int _replaying;
     private static object? _probing;
     private static readonly TimeSpan BarrierTimeout = TimeSpan.FromSeconds(10);
     private static int _resumeRequested;
-    private static Task? _watchdog;
+    private static int _watchdogGone;
+    private static int _crashIntercepted;
+    private static int _engineSends;
+    private static int _skippedCaptures;
+    private static int _failedInARow;
+    private static int _absorbedReplies;
+    private static int _absorbedSends;
+    private static string? _failureAfterReplay;
+    private const int SuppressForceCrashMs = 15_000;
+    private const int FailureAftermathMs = 30_000;
+    private const int EngineSendWaitMs = 2_000;
+    private const int QueueCloseWaitMs = 2_000;
+    private const int QueueLeaveWaitMs = 250;
+    private static readonly int[] RetryDelaysSeconds = [2, 2, 5, 10, 20];
     private static readonly TimeSpan BootstrapperTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan RetireTimeout = TimeSpan.FromSeconds(5);
     private static long _lastHeartbeatTick;
@@ -67,6 +83,7 @@ internal static class RecoveryCoordinator
     private static int _recovering;
     private static int _suspended;
     private static long _suppressForceCrashUntil;
+    private static long _failureAftermathUntil;
     private static long _lastQuarantinedTick;
     private static RenderSystem? _renderSystem;
     private static Process? _replacementProcess;
@@ -133,8 +150,9 @@ internal static class RecoveryCoordinator
             state = "Resuming rendering.";
         else
         {
-            state = "Ready. Journal is recording.";
-            healthy = true;
+            healthy = Compatibility.MissingAtStartup == 0;
+            state = healthy ? "Ready. Saving assets for crash recovery."
+                : $"Ready, but this Resonite build no longer has {Compatibility.MissingAtStartup} engine members the mod uses, so a recovery can be incomplete. See the log.";
         }
         return new StatusReport(state, healthy, Volatile.Read(ref _recoveries), Volatile.Read(ref _attemptsUsed), entries, journalBytes,
             PayloadArchiver.LiveBytes, PayloadArchiver.MemoryBytes, PayloadArchiver.DiskBytes, PayloadArchiver.SegmentCount,
@@ -148,28 +166,154 @@ internal static class RecoveryCoordinator
     internal static bool HandlesRendererExit => !ForceExit.Requested && Journal.CanRecord;
 
     internal static void NoteDeliberateKill(int processId) => Volatile.Write(ref _deliberateKillPid, processId);
-    internal static bool ShouldSuppressForceCrash => RenderingSuspended
+    private static bool ShouldSuppressForceCrash => RenderingSuspended
         || Environment.TickCount64 < Volatile.Read(ref _suppressForceCrashUntil);
+    internal static bool FailedRecently => RenderingSuspended
+        || Environment.TickCount64 < Volatile.Read(ref _failureAftermathUntil);
+
+    private static void ExtendFailureWindows()
+    {
+        Volatile.Write(ref _suppressForceCrashUntil, Environment.TickCount64 + SuppressForceCrashMs);
+        Volatile.Write(ref _failureAftermathUntil, Environment.TickCount64 + FailureAftermathMs);
+    }
+
+    private static void Attempt(string what, Action step)
+    {
+        try { step(); }
+        catch (Exception ex) { RenderiteRecoveryMod.Error($"Could not {what}. The recovery continues without it: {ex}"); }
+    }
 
     internal static void Start()
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return;
 
+        if (Engine.Current is Engine engine)
+        {
+            InterceptForceCrash(engine);
+            if (engine.RenderSystem is RenderSystem system)
+                Attempt("watch the renderer from the start", () => Observe(system));
+        }
         _ = Task.Run(MonitorLoop);
     }
 
     internal static void Observe(RenderSystem renderSystem)
     {
         _renderSystem = renderSystem;
+        if (Volatile.Read(ref _crashIntercepted) == 0 && renderSystem.Engine is Engine engine)
+            InterceptForceCrash(engine);
+
         EnsureInitializationSnapshot(renderSystem);
+    }
+
+    private static void InterceptForceCrash(Engine engine)
+    {
+        if (Interlocked.Exchange(ref _crashIntercepted, 1) != 0)
+            return;
+
+        Action? crash = engine.EnvironmentCrashCallback;
+        engine.EnvironmentCrashCallback = () =>
+        {
+            if (!HandlesForceCrash(engine))
+                crash?.Invoke();
+        };
+    }
+
+    private static bool HandlesForceCrash(Engine engine)
+    {
+        if (ForceExit.Requested || engine.ShutdownRequested)
+            return false;
+
+        try
+        {
+            RenderSystem system = engine.RenderSystem;
+            if (CalledByWatchdog())
+                return KeepWatchdog(system);
+
+            if (ShouldSuppressForceCrash)
+            {
+                RenderiteRecoveryMod.Msg($"Suppressed an engine crash request while the renderer is being recovered (rendering suspended: {RenderingSuspended}).");
+                Volatile.Write(ref _watchdogGone, 1);
+                return true;
+            }
+            return HasExited(system.RendererProcess) && Request(system, "engine crash request");
+        }
+        catch (Exception ex)
+        {
+            RenderiteRecoveryMod.Error($"Could not decide how to handle the engine's crash request: {ex}");
+            return RenderingSuspended;
+        }
+    }
+
+    private static bool CalledByWatchdog() =>
+        new StackTrace(false).GetFrames().Any(frame => frame.GetMethod()?.Name.Contains("RendererWatchdog", StringComparison.Ordinal) == true);
+
+    private static bool KeepWatchdog(RenderSystem system)
+    {
+        if (!RenderingSuspended && HasExited(system.RendererProcess) && !Request(system, "renderer watchdog"))
+            return false;
+
+        RenderiteRecoveryMod.Msg("The engine's renderer watchdog saw a renderer exit and asked Resonite to close. Recovery handles the exit, so the mod keeps the watchdog's thread and sends the bootstrapper heartbeat from it.");
+        while (!system.Engine.ShutdownRequested && !ForceExit.Requested)
+        {
+            if (!RenderingSuspended && !HandlesRendererExit && HasExited(system.RendererProcess))
+                return false;
+
+            SendHeartbeat(system);
+            Thread.Sleep(HeartbeatIntervalMs / 2);
+        }
+        return true;
+    }
+
+    private static bool HasExited(Process? process)
+    {
+        if (process is null)
+            return false;
+
+        try { return process.HasExited; }
+        catch (InvalidOperationException) { return true; }
+    }
+
+    internal static bool EnterEngineSend()
+    {
+        Interlocked.Increment(ref _engineSends);
+        if (!RenderingSuspended)
+            return true;
+
+        Interlocked.Decrement(ref _engineSends);
+        return false;
+    }
+
+    internal static void ExitEngineSend() => Interlocked.Decrement(ref _engineSends);
+
+    internal static bool AbsorbsSendFailure(RendererCommand command, Exception exception)
+    {
+        if (RecoverySend.Value || !RenderingSuspended)
+            return false;
+
+        if (Interlocked.Increment(ref _absorbedSends) <= 5)
+            RenderiteRecoveryMod.Msg($"{command.GetType().Name} could not reach the old renderer ({exception.Message}). The recovery covers it.");
+
+        return true;
+    }
+
+    internal static bool AbsorbsReplyFailure(RendererCommand command, Exception exception)
+    {
+        if (command is FrameStartData or RendererInitResult or RendererShutdownRequest || ForceExit.Requested)
+            return false;
+
+        int absorbed = Interlocked.Increment(ref _absorbedReplies);
+        if (absorbed <= 10 || absorbed % 1000 == 0)
+            RenderiteRecoveryMod.Warn($"The engine could not use a {command.GetType().Name} from the renderer ({absorbed} so far): {exception.GetType().Name}: {exception.Message} The renderer keeps running.");
+
+        return true;
     }
 
     internal static void InvalidateJournal(string reason) => Journal.Invalidate(reason);
 
     internal static void Record(RendererCommand command, bool background)
     {
-        if (RenderingSuspended || !Journal.CanRecord || !CommandJournal.ShouldRecord(command))
+        if (RecoverySend.Value || !Journal.CanRecord || !CommandJournal.ShouldRecord(command))
             return;
 
         try
@@ -182,9 +326,31 @@ internal static class RecoveryCoordinator
             IReadOnlyList<PayloadArchiver.Buffer> buffers = renderSystem is null
                 ? Array.Empty<PayloadArchiver.Buffer>() : PayloadArchiver.CaptureForJournal(command, renderSystem);
             JournalTelemetry.Add(JournalTelemetry.Stage.Capture, captureStart);
-            Journal.Record(command, background, buffers);
+            Journal.Record(WholeTexture(command, buffers), background, buffers);
         }
-        catch (Exception ex) { Journal.Invalidate($"Could not journal {command.GetType().Name}: {ex.Message}"); }
+        catch (Exception ex) { CaptureFailed(command, ex); }
+    }
+
+    private static RendererCommand WholeTexture(RendererCommand command, IReadOnlyList<PayloadArchiver.Buffer> buffers)
+    {
+        if (command is not SetTexture2DData { hint.hasRegion: true } || buffers.Count != 1 || buffers[0].Storage is not null)
+            return command;
+
+        var whole = (SetTexture2DData)CommandJournal.Deserialize(CommandJournal.Serialize(command), Pool);
+        whole.hint.region = null;
+        return whole;
+    }
+
+    private static void CaptureFailed(RendererCommand command, Exception exception)
+    {
+        if (exception is OutOfMemoryException || !CommandJournal.CanSkip(command))
+        {
+            Journal.Invalidate($"Could not journal {command.GetType().Name}: {exception.Message}");
+            return;
+        }
+        int skipped = Interlocked.Increment(ref _skippedCaptures);
+        if (skipped <= 10 || skipped % 1000 == 0)
+            RenderiteRecoveryMod.Warn($"Could not journal a {command.GetType().Name} for asset {CommandJournal.AssetId(command)?.ToString() ?? "none"} ({skipped} so far): {exception.Message} A recovery brings that asset back in an older state or blank until it is loaded again.");
     }
 
     internal static bool AllowOutbound => !RenderingSuspended || RecoverySend.Value;
@@ -202,7 +368,7 @@ internal static class RecoveryCoordinator
             if (!RenderingSuspended)
                 return false;
 
-            if (command is FrameSubmitData or KeepAlive)
+            if (command is FrameSubmitData or KeepAlive or RendererInitProgressUpdate or RendererInitFinalizeData)
                 return true;
 
             if (DeferredCommands.Count >= MaximumDeferred)
@@ -215,19 +381,46 @@ internal static class RecoveryCoordinator
                 return true;
             }
             IReadOnlyList<PayloadArchiver.Buffer> buffers = Array.Empty<PayloadArchiver.Buffer>();
+            bool journaled = true;
             RenderSystem? system = _renderSystem;
             try
             {
                 if (system is not null && Journal.CanRecord && CommandJournal.ShouldRecord(command))
                     buffers = PayloadArchiver.Capture(command, system);
             }
-            catch (Exception ex) { Journal.Invalidate($"Could not journal {command.GetType().Name}: {ex.Message}"); }
-            byte[] payload = CommandJournal.Serialize(command);
-            DeferredCommands.Add(new DeferredCommand(payload, background, buffers));
-            _deferredBytes += payload.LongLength;
+            catch (Exception ex)
+            {
+                CaptureFailed(command, ex);
+                journaled = false;
+            }
+            var deferred = new DeferredCommand(CommandJournal.Serialize(command), background, buffers, journaled);
+            string? newestKey = NewestOnlyKey(command);
+            if (newestKey is not null && NewestDeferred.TryGetValue(newestKey, out int index))
+            {
+                _deferredBytes += deferred.Payload.LongLength - DeferredCommands[index].Payload.LongLength;
+                PayloadArchiver.Release(DeferredCommands[index].Buffers);
+                DeferredCommands[index] = deferred;
+                return true;
+            }
+            if (newestKey is not null)
+                NewestDeferred[newestKey] = DeferredCommands.Count;
+            else if (command is VideoTextureLoad or VideoTextureStartAudioTrack or UnloadVideoTexture && CommandJournal.AssetId(command) is int videoId)
+                NewestDeferred.Remove(VideoUpdateKey(videoId));
+
+            DeferredCommands.Add(deferred);
+            _deferredBytes += deferred.Payload.LongLength;
             return true;
         }
     }
+
+    private static string VideoUpdateKey(int assetId) => $"VideoUpdate:{assetId}";
+
+    private static string? NewestOnlyKey(RendererCommand command) => command switch
+    {
+        VideoTextureUpdate update => VideoUpdateKey(update.assetId),
+        SetTaskbarProgress => "Taskbar",
+        _ => null
+    };
 
     internal static bool BlockQuarantined(RendererCommand command) =>
         !RecoverySend.Value && AssetQuarantine.Blocks(command);
@@ -276,6 +469,9 @@ internal static class RecoveryCoordinator
         Observe(renderSystem);
         if (Volatile.Read(ref _suspended) != 0 && Volatile.Read(ref _recovering) == 0)
         {
+            if (Volatile.Read(ref _resumeRequested) != 0)
+                Interlocked.CompareExchange(ref _failureAfterReplay, reason, null);
+
             RenderiteRecoveryMod.Warn($"Ignoring additional renderer failure while recovery is suspended: {reason}");
             ReleaseFrameWait(renderSystem);
             return true;
@@ -296,7 +492,7 @@ internal static class RecoveryCoordinator
             return true;
 
         Volatile.Write(ref _suspended, 1);
-        Volatile.Write(ref _suppressForceCrashUntil, Environment.TickCount64 + 15_000);
+        ExtendFailureWindows();
         int attempt = Interlocked.Increment(ref _attemptsUsed);
         int allowed = Settings.RecoveryAttempts;
         if (attempt > allowed)
@@ -307,16 +503,20 @@ internal static class RecoveryCoordinator
             return true;
         }
         RenderiteRecoveryMod.Warn($"Renderer failure detected ({reason}), starting recovery (attempt {attempt} of {allowed}).");
-        RendererDiagnostics.ObserveOriginal(EngineStartUtc());
-        bool deliberate = IsDeliberateKill(renderSystem.RendererProcess);
-        if (!deliberate)
-            RendererDiagnostics.ReportStopped(reason);
-
-        AssetQuarantine.RendererDied(InFlightRequests.OutstandingAssets(), deliberate);
-        InFlightRequests.Orphan();
-        MaterialRefresh.Begin(renderSystem.Engine);
-        ReleaseFrameWait(renderSystem);
-        _ = Task.Run(() => Recover(renderSystem));
+        bool deliberate = false;
+        Attempt("collect the renderer's diagnostics", () =>
+        {
+            RendererDiagnostics.ObserveOriginal(EngineStartUtc());
+            deliberate = IsDeliberateKill(renderSystem.RendererProcess);
+            if (!deliberate)
+                RendererDiagnostics.ReportStopped(reason);
+        });
+        Attempt("release the threads waiting for the old renderer's queue", () => LeaveQueues(GetHost(renderSystem)));
+        Attempt("choose the suspect assets", () => AssetQuarantine.RendererDied(InFlightRequests.OutstandingAssets(), deliberate));
+        Attempt("collect the requests in flight", InFlightRequests.Orphan);
+        Attempt("prepare the material refresh", () => MaterialRefresh.Begin(renderSystem.Engine));
+        Attempt("release the engine's frame wait", () => ReleaseFrameWait(renderSystem));
+        _ = Task.Run(() => RunRecovery(renderSystem));
         return true;
     }
 
@@ -370,7 +570,7 @@ internal static class RecoveryCoordinator
             using var measure = ResourceMetrics.Measure(ResourceMetrics.Area.Background);
             try
             {
-                if (RenderingSuspended)
+                if (RenderingSuspended || Volatile.Read(ref _watchdogGone) != 0)
                     SendHeartbeat(renderSystem);
 
                 if (IsRecovering)
@@ -389,8 +589,13 @@ internal static class RecoveryCoordinator
                     continue;
 
                 Process? process = renderSystem.RendererProcess;
-                if (process is not null && process.HasExited)
+                if (process is null)
+                    continue;
+
+                if (process.HasExited)
                     Request(renderSystem, "process exited");
+                else if (HangDetector.ReachedLimit(renderSystem, Settings.HangLimitSeconds))
+                    StopHungRenderer(renderSystem, process);
             }
             catch (InvalidOperationException) { }
             catch (Exception ex)
@@ -400,6 +605,16 @@ internal static class RecoveryCoordinator
                     RenderiteRecoveryMod.Error($"Renderer monitor error ({errors} so far), still monitoring: {ex}");
             }
         }
+    }
+
+    private static void StopHungRenderer(RenderSystem renderSystem, Process process)
+    {
+        string reason = $"not responding for {RenderiteRecoveryMod.Seconds(Settings.HangLimitSeconds)}";
+        RenderiteRecoveryMod.Error($"The renderer (PID {process.Id}) is {reason} (renderer_hang_seconds), so it is being stopped.");
+        KillReplacement(process);
+        try { process.WaitForExit(RetireTimeout); }
+        catch (Exception ex) { RenderiteRecoveryMod.Warn($"Could not wait for the stopped renderer: {ex.Message}"); }
+        Request(renderSystem, reason);
     }
 
     private static void SendHeartbeat(RenderSystem renderSystem)
@@ -419,26 +634,31 @@ internal static class RecoveryCoordinator
         catch (Exception) { return "exit code unavailable"; }
     }
 
-    private static void RetireRenderer(RenderiteMessagingHost host, Process? process)
+    private static async Task RetireRenderer(RenderiteMessagingHost host, Process? process)
     {
-        bool running;
-        try { running = process is not null && !process.HasExited; }
-        catch (InvalidOperationException) { running = false; }
-        if (!running)
+        if (process is null || HasExited(process))
             return;
 
         try { SendRecoveryCommand(host, new RendererShutdown(), false); }
         catch (Exception ex) { RenderiteRecoveryMod.Warn($"Could not ask the old renderer to close: {ex.Message}"); }
-        _ = Task.Run(async () =>
+        if (await ExitsWithin(process, RetireTimeout).ConfigureAwait(false))
+            return;
+
+        RenderiteRecoveryMod.Warn($"The old renderer (PID {process.Id}) did not close, so it is being stopped.");
+        KillReplacement(process);
+        if (!await ExitsWithin(process, RetireTimeout).ConfigureAwait(false))
+            RenderiteRecoveryMod.Warn("The old renderer is still running, starting its replacement anyway.");
+    }
+
+    private static async Task<bool> ExitsWithin(Process process, TimeSpan timeout)
+    {
+        try
         {
-            try { await process!.WaitForExitAsync().WaitAsync(RetireTimeout).ConfigureAwait(false); }
-            catch (TimeoutException)
-            {
-                RenderiteRecoveryMod.Warn($"The old renderer (PID {process!.Id}) did not close, so it is being stopped.");
-                KillReplacement(process);
-            }
-            catch (Exception) { }
-        });
+            await process.WaitForExitAsync().WaitAsync(timeout).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException) { return false; }
+        catch (InvalidOperationException) { return true; }
     }
 
     private static void KillReplacement(Process? process)
@@ -451,7 +671,33 @@ internal static class RecoveryCoordinator
             if (!process.HasExited)
                 process.Kill();
         }
-        catch (Exception ex) { RenderiteRecoveryMod.Warn($"Could not stop the failed replacement renderer: {ex.Message}"); }
+        catch (Exception ex) { RenderiteRecoveryMod.Warn($"Could not stop the renderer: {ex.Message}"); }
+    }
+
+    private static async Task RunRecovery(RenderSystem renderSystem)
+    {
+        try { await Recover(renderSystem).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            RenderiteRecoveryMod.Error($"Recovery stopped on an error it cannot retry: {ex}");
+            Volatile.Write(ref _recovering, 0);
+            if (RenderingSuspended)
+                GiveUp(renderSystem, $"Giving up: recovery cannot run ({ex.GetBaseException().Message}).");
+        }
+    }
+
+    private static async Task WaitForEngineSends()
+    {
+        long deadline = Environment.TickCount64 + EngineSendWaitMs;
+        while (Volatile.Read(ref _engineSends) > 0)
+        {
+            if (Environment.TickCount64 >= deadline)
+            {
+                RenderiteRecoveryMod.Warn("An engine thread is still recording a command it sent before the failure, so this recovery may miss it.");
+                return;
+            }
+            await Task.Delay(5).ConfigureAwait(false);
+        }
     }
 
     private static async Task Recover(RenderSystem renderSystem)
@@ -471,9 +717,11 @@ internal static class RecoveryCoordinator
         PropertyIdMap.BeginRenderer();
         DeferredVideo.Clear();
         VideoTexturesToRebind.Clear();
-        foreach (IDisposable lease in PersistentLeases)
-            lease.Dispose();
-
+        Attempt("free the buffers of the last recovery", () =>
+        {
+            foreach (IDisposable lease in PersistentLeases)
+                lease.Dispose();
+        });
         PersistentLeases.Clear();
         Volatile.Write(ref _persistentLeaseBytes, 0);
         Volatile.Write(ref _replayedBytes, 0);
@@ -483,12 +731,14 @@ internal static class RecoveryCoordinator
         Volatile.Write(ref _recoveryStartedTick, Environment.TickCount64);
         try
         {
+            RenderiteMessagingHost oldHost = GetHost(renderSystem);
+            ReleaseBlockedSenders(oldHost);
+            await WaitForEngineSends().ConfigureAwait(false);
             CommandJournal.Snapshot snapshot = Journal.Capture();
             if (snapshot.Initialization is null)
                 throw new InvalidOperationException("RendererInitData was not captured.");
 
-            RenderiteMessagingHost oldHost = GetHost(renderSystem);
-            RetireRenderer(oldHost, renderSystem.RendererProcess);
+            await RetireRenderer(oldHost, renderSystem.RendererProcess).ConfigureAwait(false);
             DisposeHost(oldHost);
 
             var newHost = new RenderiteMessagingHost(
@@ -505,8 +755,6 @@ internal static class RecoveryCoordinator
             AccessTools.Property(typeof(RenderSystem), nameof(RenderSystem.State))
                 .SetValue(renderSystem, RendererState.StartingUp);
             ResetHandshakeState(renderSystem);
-            if (!RendererWatchdogPatch.Active && (_watchdog is null || _watchdog.IsCompleted))
-                _watchdog = (Task)AccessTools.Method(typeof(RenderSystem), "RendererWatchdog").Invoke(renderSystem, null)!;
 
             RendererCommand init = CommandJournal.Deserialize(snapshot.Initialization, Pool);
             SendRecoveryCommand(newHost, init, false);
@@ -566,7 +814,9 @@ internal static class RecoveryCoordinator
             int skippedUploads = 0;
             int staleLiveBuffers = 0;
             int staleMeshes = 0;
-            int freedMeshes = 0;
+            var staleTextures = new List<string>();
+            lock (MeshesNeedingFullUpload) FreedMeshes.Clear();
+            int unreadable = 0;
             lock (RecentReplay) RecentReplay.Clear();
             Volatile.Write(ref _replaying, 1);
 
@@ -585,9 +835,6 @@ internal static class RecoveryCoordinator
                     engineReady = entry;
                     return;
                 }
-                if (entry.Type == nameof(SetTaskbarProgress))
-                    return;
-
                 if (entry.Type is nameof(VideoTextureStartAudioTrack) or nameof(VideoTextureUpdate))
                     return;
 
@@ -603,34 +850,52 @@ internal static class RecoveryCoordinator
                         return;
                     }
                 }
-                RendererCommand command;
+                RendererCommand? command = null;
                 IReadOnlyList<IDisposable> leases;
                 long payloadBytes = entry.Buffers.Sum(buffer => (long)buffer.Length);
                 using (ResourceMetrics.Measure(ResourceMetrics.Area.Recovery))
                 {
-                    command = CommandJournal.Deserialize(entry.Payload, Pool);
-                    try { leases = PayloadArchiver.Rehydrate(command, renderSystem, entry.Buffers); }
+                    try
+                    {
+                        if (entry.Payload.LongLength >= newHost.QueueCapacity - 4096)
+                            throw new InvalidDataException($"the command is {entry.Payload.LongLength / (1024 * 1024)} MB, too large for the renderer's queue.");
+
+                        command = CommandJournal.Deserialize(entry.Payload, Pool);
+                        leases = PayloadArchiver.Rehydrate(command, renderSystem, entry);
+                    }
+                    catch (Exception ex) when (ex is not (PayloadArchiver.StalePayloadException or OutOfMemoryException or TargetInvocationException))
+                    {
+                        if (++unreadable <= 10)
+                            RenderiteRecoveryMod.Warn($"Could not read {entry.Type} (asset {entry.AssetId?.ToString() ?? "none"}) back from the journal, so it is left out: {ex.Message}");
+
+                        if (command is not null)
+                            AnswerSkipped(command);
+
+                        taskbar.Report(++sent);
+                        return;
+                    }
                     catch (PayloadArchiver.StalePayloadException stale)
                     {
                         if (command is MeshUploadData staleMesh)
                         {
                             if (stale.Changed)
                                 staleMeshes++;
-                            else
-                                freedMeshes++;
 
                             lock (MeshesNeedingFullUpload)
                             {
+                                if (!stale.Changed)
+                                    FreedMeshes.Add(staleMesh.assetId);
+
                                 MeshesNeedingFullUpload.Add(staleMesh.assetId);
                                 _anyMeshNeedsFullUpload = true;
                             }
                         }
-                        else
+                        else if (command is PointRenderBufferUpload or TrailRenderBufferUpload)
                             staleLiveBuffers++;
+                        else
+                            staleTextures.Add($"{entry.Type} {entry.AssetId}");
 
-                        if (InFlightRequests.RequestKey(command) is string requestKey && AssetQuarantine.Reply(requestKey) is RendererCommand consumed)
-                            InFlightRequests.Adopt(consumed);
-
+                        AnswerSkipped(command!);
                         taskbar.Report(++sent);
                         return;
                     }
@@ -706,8 +971,11 @@ internal static class RecoveryCoordinator
             if (staleMeshes > 0)
                 RenderiteRecoveryMod.Msg($"{staleMeshes} meshes changed since their last upload (the engine was already preparing the next one), so they were not replayed. Their next upload is sent in full.");
 
-            if (freedMeshes > 0)
-                RenderiteRecoveryMod.Warn($"{freedMeshes} meshes were no longer in the engine's memory and had no saved copy, so they were not replayed. Their next upload is sent in full. A mesh the engine never uploads again stays invisible until it reloads. Please report this with the log.");
+            if (staleTextures.Count > 0)
+                RenderiteRecoveryMod.Warn($"{staleTextures.Count} textures were freed by the engine without a saved copy, so they were not replayed ({string.Join(", ", staleTextures.Take(20))}{(staleTextures.Count > 20 ? ", ..." : "")}). They stay blank until they change or reload. Please report this with the log.");
+
+            if (unreadable > 0)
+                RenderiteRecoveryMod.Error($"{unreadable} journal entries could not be read back and were left out. Their assets stay blank, invisible or outdated until they are loaded again. Please report this with the log.");
 
             if (skippedUploads > 0)
                 RenderiteRecoveryMod.Warn($"Skipped {skippedUploads} texture uploads for {unformatted.Count} textures that had no format in the journal (assets {string.Join(", ", unformatted.Take(20))}{(unformatted.Count > 20 ? ", ..." : "")}). The renderer rejects data before a format, so these textures stay blank until they are reloaded. Please report this with the log.");
@@ -767,11 +1035,13 @@ internal static class RecoveryCoordinator
             pipeline.Dispose();
             Volatile.Write(ref _abort, null);
             Volatile.Write(ref _replacementProcess, null);
+            ExtendFailureWindows();
             Volatile.Write(ref _recovering, 0);
         }
 
         if (succeeded)
         {
+            Volatile.Write(ref _failedInARow, 0);
             Volatile.Write(ref _lastRecoveredTick, Environment.TickCount64);
             return;
         }
@@ -781,15 +1051,26 @@ internal static class RecoveryCoordinator
             RenderiteRecoveryMod.Msg("Resonite is exiting, so recovery will not be retried.");
             return;
         }
-        if (!TakeRetry(renderSystem, confirmedSuspect))
+        int failures = confirmedSuspect ? 1 : Interlocked.Increment(ref _failedInARow);
+        int delay = RetryDelaysSeconds[Math.Clamp(failures - 1, 0, RetryDelaysSeconds.Length - 1)];
+        if (!TakeRetry(renderSystem, confirmedSuspect, delay))
             return;
 
-        await Task.Delay(2_000).ConfigureAwait(false);
+        await Task.Delay(TimeSpan.FromSeconds(delay)).ConfigureAwait(false);
+        if (ForceExit.Requested || renderSystem.Engine.ShutdownRequested)
+            return;
+
         if (Interlocked.CompareExchange(ref _recovering, 1, 0) == 0)
-            _ = Task.Run(() => Recover(renderSystem));
+            _ = Task.Run(() => RunRecovery(renderSystem));
     }
 
-    private static bool TakeRetry(RenderSystem renderSystem, bool confirmedSuspect)
+    private static void AnswerSkipped(RendererCommand command)
+    {
+        if (InFlightRequests.RequestKey(command) is string requestKey && AssetQuarantine.Reply(requestKey) is RendererCommand reply)
+            InFlightRequests.Adopt(reply);
+    }
+
+    private static bool TakeRetry(RenderSystem renderSystem, bool confirmedSuspect, int delaySeconds)
     {
         if (Journal.IncompleteReason is string journalOff)
         {
@@ -808,7 +1089,7 @@ internal static class RecoveryCoordinator
             return false;
         }
         int next = Interlocked.Increment(ref _attemptsUsed);
-        RenderiteRecoveryMod.Warn($"Retrying recovery (attempt {next} of {allowed}) in 2 seconds.");
+        RenderiteRecoveryMod.Warn($"Retrying recovery (attempt {next} of {allowed}) in {RenderiteRecoveryMod.Seconds(delaySeconds)}.");
         return true;
     }
 
@@ -853,12 +1134,47 @@ internal static class RecoveryCoordinator
         if (IsRecovering || Interlocked.Exchange(ref _resumeRequested, 0) == 0)
             return;
 
-        StaleFrameResults.Complete(system);
-        RenderStateResync.RequestAll();
-        FlushDeferredAndResume(system);
-        FlushVideoRebinds(system);
-        InFlightRequests.Deliver(reply => Forward(system, reply, 0));
+        Attempt("complete the old renderer's frame results", () => StaleFrameResults.Complete(system));
+        Attempt("request the world resynchronization", RenderStateResync.RequestAll);
+        Attempt("send the commands queued during the recovery", () => FlushDeferredAndResume(system));
+        Volatile.Write(ref _suspended, 0);
+        Attempt("rebind the video textures", () => FlushVideoRebinds(system));
+        Attempt("deliver the replies of requests in flight", () => InFlightRequests.Deliver(reply => Forward(system, reply, 0)));
+        Attempt("answer the texture readbacks in flight", () => OrphanedReadbacks.Fail(system, reply => Forward(system, reply, 0)));
+        Attempt("answer the reflection probe bakes in flight", () => OrphanedProbeRenders.Fail(system, reply => Forward(system, reply, 0)));
+        Attempt("check the frame request of the new renderer", () => EnsureFrameRequest(system));
+        ExtendFailureWindows();
         RenderiteRecoveryMod.Msg("Rendering resumed.");
+        _ = ReportLostMeshes();
+        if (Interlocked.Exchange(ref _failureAfterReplay, null) is string failure)
+            Request(system, failure);
+    }
+
+    private static async Task ReportLostMeshes()
+    {
+        lock (MeshesNeedingFullUpload)
+        {
+            if (FreedMeshes.Count == 0)
+                return;
+        }
+        await Task.Delay(FreedMeshGrace).ConfigureAwait(false);
+        int[] lost;
+        lock (MeshesNeedingFullUpload)
+        {
+            if (RenderingSuspended)
+                return;
+
+            lost = FreedMeshes.Where(MeshesNeedingFullUpload.Contains).ToArray();
+            FreedMeshes.Clear();
+        }
+        if (lost.Length > 0)
+            RenderiteRecoveryMod.Warn($"{lost.Length} meshes were freed by the engine without a saved copy and were not uploaded again since the recovery (assets {string.Join(", ", lost.Take(20))}{(lost.Length > 20 ? ", ..." : "")}). They stay invisible until they change or reload. Please report this with the log.");
+    }
+
+    private static void EnsureFrameRequest(RenderSystem system)
+    {
+        if (AccessTools.Field(typeof(RenderSystem), "_frameStartEvent").GetValue(system) is EventWaitHandle handle && !handle.WaitOne(0))
+            handle.Set();
     }
 
     private static void FlushDeferredAndResume(RenderSystem system)
@@ -867,6 +1183,7 @@ internal static class RecoveryCoordinator
         {
             RenderiteMessagingHost host = GetHost(system);
             int sent = 0;
+            InFlightRequests.StopOrphaning();
             foreach (DeferredCommand deferred in DeferredCommands)
             {
                 try
@@ -878,7 +1195,9 @@ internal static class RecoveryCoordinator
                         continue;
                     }
                     CompleteSkippedMesh(command);
-                    Journal.Record(command, deferred.Background, deferred.Buffers);
+                    if (deferred.Journaled)
+                        Journal.Record(command, deferred.Background, deferred.Buffers);
+
                     InFlightRequests.Sent(command);
                     if (command is MaterialsUpdateBatch batch)
                         PropertyIdMap.Rewrite(batch, system);
@@ -896,6 +1215,7 @@ internal static class RecoveryCoordinator
                 RenderiteRecoveryMod.Msg($"Sent {sent} engine commands that were queued during recovery.");
 
             DeferredCommands.Clear();
+            NewestDeferred.Clear();
             _deferredBytes = 0;
             _deferOverflow = false;
             Volatile.Write(ref _suspended, 0);
@@ -1102,6 +1422,9 @@ internal static class RecoveryCoordinator
         }
     }
 
+    internal static void TextureBufferFreeing(string family, int assetId, int bufferId, SharedMemoryBlockLease block) =>
+        Journal.PreserveTexture(family, assetId, bufferId, block.BlockBytesStart, block.BlockBytesSize, block.RawData);
+
     internal static void MeshBufferFreeing(Mesh mesh)
     {
         if (MeshBufferFreePatch.BufferOf(mesh)?.Data is not SharedMemoryBlockLease { Manager: { } manager } lease)
@@ -1113,17 +1436,18 @@ internal static class RecoveryCoordinator
 
     private static void CompleteSkippedMesh(RendererCommand command)
     {
-        if (!_anyMeshNeedsFullUpload || command is not MeshUploadData mesh)
+        if (!_anyMeshNeedsFullUpload || command is not (MeshUploadData or MeshUnload) || CommandJournal.AssetId(command) is not int assetId)
             return;
 
         lock (MeshesNeedingFullUpload)
         {
-            if (!MeshesNeedingFullUpload.Remove(mesh.assetId))
+            if (!MeshesNeedingFullUpload.Remove(assetId))
                 return;
 
             _anyMeshNeedsFullUpload = MeshesNeedingFullUpload.Count > 0;
         }
-        mesh.uploadHint = CompleteMeshHint(mesh.uploadHint);
+        if (command is MeshUploadData mesh)
+            mesh.uploadHint = CompleteMeshHint(mesh.uploadHint);
     }
 
     private static MeshUploadHint CompleteMeshHint(MeshUploadHint hint)
@@ -1314,10 +1638,22 @@ internal static class RecoveryCoordinator
         if (renderSystem.Engine.BootstrapperManager is not null)
         {
             Task<Process> viaBootstrapper = renderSystem.Engine.BootstrapperManager.StartRenderer(rendererPath, args);
-            if (await Task.WhenAny(viaBootstrapper, Task.Delay(BootstrapperTimeout)).ConfigureAwait(false) == viaBootstrapper)
-                return await viaBootstrapper.ConfigureAwait(false);
+            try
+            {
+                Process started = await viaBootstrapper.WaitAsync(BootstrapperTimeout).ConfigureAwait(false);
+                if (started is not null)
+                    return started;
 
-            RenderiteRecoveryMod.Warn($"The bootstrapper did not confirm the renderer start within {BootstrapperTimeout.TotalSeconds:F0} seconds, starting it directly.");
+                RenderiteRecoveryMod.Warn("The bootstrapper did not find the renderer it started, starting it directly.");
+            }
+            catch (TimeoutException)
+            {
+                RenderiteRecoveryMod.Warn($"The bootstrapper did not confirm the renderer start within {BootstrapperTimeout.TotalSeconds:F0} seconds, starting it directly.");
+            }
+            catch (Exception ex)
+            {
+                RenderiteRecoveryMod.Warn($"The bootstrapper could not start the renderer ({ex.Message}), starting it directly.");
+            }
             _ = viaBootstrapper.ContinueWith(late =>
             {
                 if (late.IsCompletedSuccessfully)
@@ -1415,16 +1751,53 @@ internal static class RecoveryCoordinator
 
     private static void SetHost(RenderSystem system, RenderiteMessagingHost host) => AccessTools.Field(typeof(RenderSystem), "_messagingHost").SetValue(system, host);
 
-    private static void DisposeHost(RenderiteMessagingHost host)
+    private static IEnumerable<MessagingManager> Managers(RenderiteMessagingHost host)
     {
         foreach (string fieldName in new[] { "_primary", "_background" })
         {
-            if (AccessTools.Field(typeof(RenderiteMessagingHost), fieldName).GetValue(host) is not MessagingManager manager)
-                continue;
+            if (AccessTools.Field(typeof(RenderiteMessagingHost), fieldName).GetValue(host) is MessagingManager manager)
+                yield return manager;
+        }
+    }
 
+    private static void ReleaseBlockedSenders(RenderiteMessagingHost host)
+    {
+        foreach (MessagingManager manager in Managers(host))
+        {
             manager.FailureHandler = null!;
             manager.CommandHandler = null!;
-            manager.Dispose();
+            manager.WarningHandler = static _ => throw new InvalidOperationException("the renderer's queue is full and closed");
+        }
+    }
+
+    private static void LeaveQueues(RenderiteMessagingHost host)
+    {
+        ReleaseBlockedSenders(host);
+        foreach (MessagingManager manager in Managers(host))
+        {
+            if (AccessTools.Field(typeof(MessagingManager), "_lock")?.GetValue(manager) is { } gate && Monitor.TryEnter(gate, QueueLeaveWaitMs))
+                Monitor.Exit(gate);
+        }
+    }
+
+    private static void DisposeHost(RenderiteMessagingHost host)
+    {
+        ReleaseBlockedSenders(host);
+        foreach (MessagingManager manager in Managers(host))
+        {
+            object? gate = AccessTools.Field(typeof(MessagingManager), "_lock")?.GetValue(manager);
+            bool held = gate is not null && Monitor.TryEnter(gate, QueueCloseWaitMs);
+            try
+            {
+                manager.Dispose();
+                if (held && AccessTools.Field(typeof(MessagingManager), "receiverThread")?.GetValue(manager) is Thread receiver)
+                    receiver.Join(QueueCloseWaitMs);
+            }
+            finally
+            {
+                if (held)
+                    Monitor.Exit(gate!);
+            }
         }
     }
 

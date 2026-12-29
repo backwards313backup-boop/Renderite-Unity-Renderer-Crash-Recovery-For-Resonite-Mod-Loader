@@ -91,12 +91,29 @@ internal static class PayloadArchiver
         return descriptors.Count == 0 ? null : descriptors;
     }
 
+    private static readonly ConcurrentDictionary<int, SharedMemoryBlockManager> KnownManagers = new();
+
+    internal static void ForgetManager(int id) => KnownManagers.TryRemove(id, out _);
+
     private static SharedMemoryBlockManager? FindManager(RenderSystem system, int id)
     {
         var manager = (SharedMemoryManager)SharedMemoryField.GetValue(system)!;
-        foreach (SharedMemoryBlockManager candidate in (IEnumerable)ManagersField.GetValue(manager)!)
+        if (KnownManagers.TryGetValue(id, out SharedMemoryBlockManager? known) && ReferenceEquals(known.Manager, manager))
+            return known;
+
+        SharedMemoryBlockManager? found = SearchManagers(manager, id);
+        if (found is not null)
+            KnownManagers[id] = found;
+
+        return found;
+    }
+
+    private static SharedMemoryBlockManager? SearchManagers(SharedMemoryManager manager, int id)
+    {
+        ReadOnlySpan<SharedMemoryBlockManager?> managers = CollectionsMarshal.AsSpan((List<SharedMemoryBlockManager?>)ManagersField.GetValue(manager)!);
+        for (int i = managers.Length - 1; i >= 0; i--)
         {
-            if (candidate.Id == id)
+            if (managers[i] is { } candidate && candidate.Id == id)
                 return candidate;
         }
 
@@ -114,6 +131,9 @@ internal static class PayloadArchiver
 
     internal static IReadOnlyList<Buffer> CaptureForJournal(RendererCommand command, RenderSystem system)
     {
+        if (LiveTextures.Track(command, system, out SharedMemoryBufferDescriptor<byte> texture))
+            return [new Buffer(texture.bufferId, texture.bufferCapacity, texture.offset, texture.length, null)];
+
         if (!ReadsLive(command))
             return Capture(command, system);
 
@@ -134,8 +154,9 @@ internal static class PayloadArchiver
         return result;
     }
 
-    private static bool OwnedBy(RendererCommand command, object? owner) => command switch
+    private static bool OwnedBy(RendererCommand command, Buffer source, object? owner) => command switch
     {
+        SetTexture2DData or SetCubemapData or SetTexture3DData => LiveTextures.Holds(source, command),
         MeshUploadData mesh => owner is Mesh asset && ((IRendererAsset)asset).AssetId == mesh.assetId,
         _ => owner?.GetType().Namespace == "PhotonDust"
     };
@@ -150,7 +171,7 @@ internal static class PayloadArchiver
         {
             var blocks = (SortedList<int, SharedMemoryBlockLease>)BlocksField.GetValue(manager)!;
             if (!blocks.TryGetValue(source.Offset, out SharedMemoryBlockLease? block) || block.BlockBytesSize != source.Length
-                || !OwnedBy(command, block.Owner))
+                || !OwnedBy(command, source, block.Owner))
                 return false;
 
             manager.RawData.Slice(source.Offset, source.Length).CopyTo(destination);
@@ -237,6 +258,16 @@ internal static class PayloadArchiver
             throw new InvalidOperationException($"Shared-memory descriptor {bufferId}@{offset}+{length} exceeds capacity {source.Capacity}.");
 
         return source.RawData.Slice(offset, length);
+    }
+
+    internal static IReadOnlyList<IDisposable> Rehydrate(RendererCommand command, RenderSystem system, CommandJournal.Entry entry)
+    {
+        IReadOnlyList<Buffer> buffers = entry.Buffers;
+        try { return Rehydrate(command, system, buffers); }
+        catch (StalePayloadException) when (!ReferenceEquals(buffers, entry.Buffers))
+        {
+            return Rehydrate(command, system, entry.Buffers);
+        }
     }
 
     internal static IReadOnlyList<IDisposable> Rehydrate(

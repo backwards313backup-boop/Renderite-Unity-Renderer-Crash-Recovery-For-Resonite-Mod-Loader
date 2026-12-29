@@ -19,7 +19,7 @@ internal sealed class CommandJournal
     private readonly List<Entry> _entries = new();
     private readonly Dictionary<(string Type, int AssetId), Entry> _latest = new();
     private readonly Dictionary<(string Family, int AssetId), List<Entry>> _byAsset = new();
-    private readonly Dictionary<int, SetTexture2DFormat> _texture2DFormats = new();
+    private readonly Dictionary<(string Family, int AssetId), TextureShape> _textureShapes = new();
     private readonly HashSet<Entry> _superseded = new(ReferenceEqualityComparer.Instance);
     private readonly Totals _totals = new();
     private byte[]? _initialization;
@@ -161,6 +161,32 @@ internal sealed class CommandJournal
         return true;
     }
 
+    internal void PreserveTexture(string family, int assetId, int bufferId, int offset, int length, ReadOnlySpan<byte> data)
+    {
+        List<Entry> entries;
+        lock (_gate)
+        {
+            if (!_byAsset.TryGetValue((family, assetId), out List<Entry>? history))
+                return;
+
+            entries = history.Where(entry => IsTextureData(entry) && entry.Buffers.Count == 1
+                && entry.Buffers[0] is { Storage: null } live && live.Id == bufferId && live.Offset == offset && live.Length == length).ToList();
+        }
+        foreach (Entry entry in entries)
+        {
+            PayloadArchiver.Buffer saved = PayloadArchiver.Preserve(entry.Buffers[0], data);
+            bool kept;
+            lock (_gate)
+            {
+                kept = !entry.Superseded;
+                if (kept)
+                    entry.Buffers = [saved];
+            }
+            if (!kept)
+                PayloadArchiver.Release([saved]);
+        }
+    }
+
     private void RemoveStreaming(Entry entry, JournalTelemetry.Removal? reason)
     {
         entry.Superseded = true;
@@ -240,14 +266,12 @@ internal sealed class CommandJournal
                 SupersedeLatest(unloadedId, type);
 
             SupersedeAsset(family, unloadedId, _ => true, JournalTelemetry.Removal.Unloaded);
-            if (family == Texture2DFamily)
-                _texture2DFormats.Remove(unloadedId);
-
+            _textureShapes.Remove((family, unloadedId));
             DeferRelease(buffers);
             return;
         }
 
-        if (CompactTexture2D(command))
+        if (CompactTexture(command))
         {
             DeferRelease(buffers);
             return;
@@ -417,11 +441,14 @@ internal sealed class CommandJournal
     {
         RendererInitResult or RendererInitProgressUpdate or FrameStartData
             or RendererShutdownRequest or RendererShutdown or KeepAlive
-            or FreeSharedMemoryView => false,
+            or FreeSharedMemoryView or SetTaskbarProgress => false,
         FrameSubmitData or LightsBufferRendererSubmission => false,
         MaterialsUpdateBatch or UnloadMaterial or UnloadMaterialPropertyBlock => false,
         _ => true
     };
+
+    internal static bool CanSkip(RendererCommand command) => command is SetTexture2DData or SetTexture3DData or SetCubemapData
+        or MeshUploadData or GaussianSplatUpload or PointRenderBufferUpload or TrailRenderBufferUpload or SetWindowIcon;
 
     private const string Texture2DFamily = "Texture2D";
 
@@ -445,50 +472,68 @@ internal sealed class CommandJournal
         UnloadTexture3D value => ("Texture3D", [nameof(SetTexture3DProperties)], value.assetId),
         UnloadCubemap value => ("Cubemap", [nameof(SetCubemapProperties)], value.assetId),
         ShaderUnload value => ("Shader", [], value.assetId),
-        UnloadRenderTexture value => ("RenderTexture", [], value.assetId),
+        UnloadRenderTexture value => ("RenderTexture", [nameof(SetRenderTextureFormat)], value.assetId),
         UnloadGaussianSplat value => ("GaussianSplat", [], value.assetId),
-        UnloadDesktopTexture value => ("DesktopTexture", [], value.assetId),
+        UnloadDesktopTexture value => ("DesktopTexture", [nameof(SetDesktopTextureProperties)], value.assetId),
         _ => null
     };
 
     private static int? LatestKey(RendererCommand command, Entry entry) => command switch
     {
         VideoTextureLoad or VideoTextureProperties or VideoTextureUpdate
-            or VideoTextureStartAudioTrack or SetTexture2DProperties or SetTexture3DProperties or SetCubemapProperties => entry.AssetId,
+            or VideoTextureStartAudioTrack or SetTexture2DProperties or SetTexture3DProperties or SetCubemapProperties
+            or SetRenderTextureFormat or SetDesktopTextureProperties => entry.AssetId,
+        PostProcessingConfig or QualityConfig or ResolutionConfig or DesktopConfig or RenderDecouplingConfig
+            or GaussianSplatConfig or RendererParentWindow => 0,
+        SetWindowIcon value => value.isOverlay ? 1 : 0,
         _ => null
     };
 
-    private bool CompactTexture2D(RendererCommand command)
-    {
-        switch (command)
-        {
-            case SetTexture2DFormat format:
-                if (_texture2DFormats.TryGetValue(format.assetId, out SetTexture2DFormat? previous))
-                {
-                    bool same = previous.width == format.width && previous.height == format.height
-                        && previous.mipmapCount == format.mipmapCount && previous.format == format.format
-                        && previous.profile == format.profile;
-                    if (same)
-                    {
-                        JournalTelemetry.Identical(nameof(SetTexture2DFormat), format.assetId);
-                        return true;
-                    }
+    private readonly record struct TextureShape(int Width, int Height, int Depth, int Mips, TextureFormat Format, ColorProfile Profile);
 
-                    SupersedeAsset(Texture2DFamily, format.assetId, entry =>
-                        entry.Type is nameof(SetTexture2DFormat) or nameof(SetTexture2DData), JournalTelemetry.Removal.Rewritten);
-                }
-                _texture2DFormats[format.assetId] = new SetTexture2DFormat
+    private static TextureShape? ShapeOf(RendererCommand command) => command switch
+    {
+        SetTexture2DFormat value => new TextureShape(value.width, value.height, 1, value.mipmapCount, value.format, value.profile),
+        SetTexture3DFormat value => new TextureShape(value.width, value.height, value.depth, value.mipmapCount, value.format, value.profile),
+        SetCubemapFormat value => new TextureShape(value.size, value.size, 6, value.mipmapCount, value.format, value.profile),
+        _ => null
+    };
+
+    private static int? WholeUploadMips(RendererCommand command) => command switch
+    {
+        SetTexture2DData { startMipLevel: 0, hint.hasRegion: false } value => value.mipMapSizes?.Count ?? 0,
+        SetCubemapData { startMipLevel: 0 } value => value.mipMapSizes?.Count ?? 0,
+        SetTexture3DData => int.MaxValue,
+        _ => null
+    };
+
+    private static bool IsTextureData(Entry entry) =>
+        entry.Type is nameof(SetTexture2DData) or nameof(SetTexture3DData) or nameof(SetCubemapData);
+
+    private static bool IsTextureFormat(Entry entry) =>
+        entry.Type is nameof(SetTexture2DFormat) or nameof(SetTexture3DFormat) or nameof(SetCubemapFormat);
+
+    private bool CompactTexture(RendererCommand command)
+    {
+        if (Family(command) is not string family || AssetId(command) is not int assetId)
+            return false;
+
+        if (ShapeOf(command) is TextureShape shape)
+        {
+            if (_textureShapes.TryGetValue((family, assetId), out TextureShape previous))
+            {
+                if (previous == shape)
                 {
-                    assetId = format.assetId, width = format.width, height = format.height,
-                    mipmapCount = format.mipmapCount, format = format.format, profile = format.profile
-                };
-                break;
-            case SetTexture2DData data when data.startMipLevel == 0 && !data.hint.hasRegion
-                && _texture2DFormats.TryGetValue(data.assetId, out SetTexture2DFormat? current)
-                && (data.mipMapSizes?.Count ?? 0) >= current.mipmapCount:
-                SupersedeAsset(Texture2DFamily, data.assetId, entry => entry.Type == nameof(SetTexture2DData), JournalTelemetry.Removal.Rewritten);
-                break;
+                    JournalTelemetry.Identical(command.GetType().Name, assetId);
+                    return true;
+                }
+                SupersedeAsset(family, assetId, entry => IsTextureFormat(entry) || IsTextureData(entry), JournalTelemetry.Removal.Rewritten);
+            }
+            _textureShapes[(family, assetId)] = shape;
         }
+        else if (WholeUploadMips(command) is int mips && _textureShapes.TryGetValue((family, assetId), out TextureShape current) && mips >= current.Mips)
+            SupersedeAsset(family, assetId, IsTextureData, JournalTelemetry.Removal.Rewritten);
+
         return false;
     }
 
@@ -550,7 +595,7 @@ internal sealed class CommandJournal
         }
         _latest.Clear();
         _byAsset.Clear();
-        _texture2DFormats.Clear();
+        _textureShapes.Clear();
         _superseded.Clear();
         _totals.PayloadBytes = 0;
     }
@@ -638,9 +683,9 @@ internal sealed class CommandJournal
         internal bool Background { get; } = background;
         internal string Type { get; } = type;
         internal int? AssetId { get; } = assetId;
-        internal IReadOnlyList<PayloadArchiver.Buffer> Buffers { get; } = buffers;
+        internal IReadOnlyList<PayloadArchiver.Buffer> Buffers { get; set; } = buffers;
         internal long BufferBytes { get; } = SumLengths(buffers);
-        internal long ArchivedBytes { get; } = SumArchived(buffers);
+        internal long ArchivedBytes => SumArchived(Buffers);
         internal long RecordedTimestamp { get; } = Stopwatch.GetTimestamp();
         internal bool Superseded { get; set; }
 

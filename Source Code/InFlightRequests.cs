@@ -8,13 +8,36 @@ internal static class InFlightRequests
     private static readonly Dictionary<string, int> Outstanding = new();
     private static readonly Dictionary<string, int> Orphaned = new();
     private static readonly List<RendererCommand> Adopted = new();
+    private static bool _orphaning;
 
     internal static void Sent(RendererCommand request)
     {
         if (RequestKey(request) is not string key)
             return;
 
-        lock (Gate) Outstanding[key] = Outstanding.GetValueOrDefault(key) + 1;
+        lock (Gate)
+        {
+            Dictionary<string, int> waiting = _orphaning ? Orphaned : Outstanding;
+            waiting[key] = waiting.GetValueOrDefault(key) + 1;
+        }
+    }
+
+    private static bool TakeOne(Dictionary<string, int> waiting, string key)
+    {
+        if (!waiting.TryGetValue(key, out int count))
+            return false;
+
+        if (count <= 1)
+            waiting.Remove(key);
+        else
+            waiting[key] = count - 1;
+
+        return true;
+    }
+
+    internal static void StopOrphaning()
+    {
+        lock (Gate) _orphaning = false;
     }
 
     internal static void Answered(RendererCommand reply)
@@ -24,13 +47,8 @@ internal static class InFlightRequests
 
         lock (Gate)
         {
-            if (!Outstanding.TryGetValue(key, out int count))
-                return;
-
-            if (count <= 1)
-                Outstanding.Remove(key);
-            else
-                Outstanding[key] = count - 1;
+            if (!TakeOne(Outstanding, key))
+                TakeOne(Orphaned, key);
         }
     }
 
@@ -56,6 +74,7 @@ internal static class InFlightRequests
                 Orphaned[key] = Orphaned.GetValueOrDefault(key) + count;
 
             Outstanding.Clear();
+            _orphaning = true;
             if (Orphaned.Count > 0)
                 RenderiteRecoveryMod.Msg($"{Orphaned.Values.Sum()} renderer requests were in flight at the failure. Their replies will be passed to the engine after replay.");
         }
@@ -68,13 +87,8 @@ internal static class InFlightRequests
 
         lock (Gate)
         {
-            if (!Orphaned.TryGetValue(key, out int count))
+            if (!TakeOne(Orphaned, key))
                 return false;
-
-            if (count <= 1)
-                Orphaned.Remove(key);
-            else
-                Orphaned[key] = count - 1;
 
             Adopted.Add(reply);
             return true;
@@ -86,18 +100,7 @@ internal static class InFlightRequests
         if (ReplyKey(reply) is not string key)
             return false;
 
-        lock (Gate)
-        {
-            if (!Orphaned.TryGetValue(key, out int count))
-                return false;
-
-            if (count <= 1)
-                Orphaned.Remove(key);
-            else
-                Orphaned[key] = count - 1;
-
-            return true;
-        }
+        lock (Gate) return TakeOne(Orphaned, key);
     }
 
     internal static void Deliver(Action<RendererCommand> forward)
@@ -110,18 +113,11 @@ internal static class InFlightRequests
             Adopted.Clear();
             foreach (string key in Orphaned.Keys.ToList())
             {
-                Func<RendererCommand?>? synthesize = key.StartsWith(LightsPrefix, StringComparison.Ordinal)
-                    ? () => new LightsBufferRendererConsumed { globalUniqueId = int.Parse(key.AsSpan(LightsPrefix.Length)) }
-                    : key.StartsWith(MaterialBatchPrefix, StringComparison.Ordinal)
-                        ? () => new MaterialsUpdateBatchResult { updateBatchId = int.Parse(key.AsSpan(MaterialBatchPrefix.Length)) }
-                        : AssetQuarantine.IsQuarantined(key)
-                            ? () => AssetQuarantine.Reply(key)
-                            : null;
-                if (synthesize is null || synthesize() is null)
+                if (Synthesize(key) is null)
                     continue;
 
                 for (int i = 0; i < Orphaned[key]; i++)
-                    replies.Add(synthesize()!);
+                    replies.Add(Synthesize(key)!);
 
                 Orphaned.Remove(key);
             }
@@ -153,6 +149,24 @@ internal static class InFlightRequests
 
     private const string LightsPrefix = "Lights:";
     private const string MaterialBatchPrefix = "MaterialBatch:";
+    private const string WindowIconPrefix = "WindowIcon:";
+
+    private static RendererCommand? Synthesize(string key)
+    {
+        if (key.StartsWith(LightsPrefix, StringComparison.Ordinal))
+            return new LightsBufferRendererConsumed { globalUniqueId = int.Parse(key.AsSpan(LightsPrefix.Length)) };
+
+        if (key.StartsWith(MaterialBatchPrefix, StringComparison.Ordinal))
+            return new MaterialsUpdateBatchResult { updateBatchId = int.Parse(key.AsSpan(MaterialBatchPrefix.Length)) };
+
+        if (key.StartsWith(WindowIconPrefix, StringComparison.Ordinal))
+            return new SetWindowIconResult { requestId = int.Parse(key.AsSpan(WindowIconPrefix.Length)), success = false };
+
+        return IsTexture(key) || AssetQuarantine.IsQuarantined(key) ? AssetQuarantine.Reply(key) : null;
+    }
+
+    private static bool IsTexture(string key) => key.StartsWith("Texture2D:", StringComparison.Ordinal)
+        || key.StartsWith("Texture3D:", StringComparison.Ordinal) || key.StartsWith("Cubemap:", StringComparison.Ordinal);
 
     internal static string? RequestKey(RendererCommand request) => request switch
     {
@@ -175,6 +189,7 @@ internal static class InFlightRequests
         TrailRenderBufferUpload value => $"TrailBuffer:{value.assetId}",
         GaussianSplatUpload value => $"GaussianSplat:{value.assetId}",
         LightsBufferRendererSubmission value => $"{LightsPrefix}{value.lightsBufferUniqueId}",
+        SetWindowIcon value => $"{WindowIconPrefix}{value.requestId}",
         _ => null
     };
 
@@ -193,6 +208,7 @@ internal static class InFlightRequests
         TrailRenderBufferConsumed value => $"TrailBuffer:{value.assetId}",
         GaussianSplatResult value => $"GaussianSplat:{value.assetId}",
         LightsBufferRendererConsumed value => $"{LightsPrefix}{value.globalUniqueId}",
+        SetWindowIconResult value => $"{WindowIconPrefix}{value.requestId}",
         _ => null
     };
 }

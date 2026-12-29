@@ -10,6 +10,28 @@ internal static class StaleFrameResults
 {
     private static readonly FieldInfo ScheduledTasks = AccessTools.Field(typeof(ReflectionProbeSH2Manager), "_scheduledTasks");
 
+    private static readonly FieldInfo? CompleteTasks = AccessTools.DeclaredField(typeof(FrameFinalizeHandler), "_frameCompleteTasks");
+
+    internal static IEnumerable<string> MissingMembers()
+    {
+        if (CompleteTasks is null)
+            yield return "FrameFinalizeHandler._frameCompleteTasks";
+    }
+
+    internal static void FinishAfterFailure(FrameFinalizeHandler handler)
+    {
+        if (!RecoveryCoordinator.FailedRecently || CompleteTasks?.GetValue(handler) is not List<Action> tasks || tasks.Count == 0)
+            return;
+
+        Action[] waiting = tasks.ToArray();
+        tasks.Clear();
+        foreach (Action task in waiting)
+        {
+            try { task(); }
+            catch (Exception ex) { RenderiteRecoveryMod.Warn($"A frame task could not finish after the renderer failure: {ex}"); }
+        }
+    }
+
     internal static void Complete(RenderSystem system)
     {
         foreach (World world in system.Engine.WorldManager.Worlds)
